@@ -53,3 +53,20 @@ These are some issues I faced while setting up my STM32 project. I wrote down th
 ## Current Status
 
 The onboard LED blinking program is working. USART1 is configured for 115200 baud, but UART output still needs to be verified on the PC. Sensor interfacing and MicroSD logging are planned for later stages.
+## Latest Progress — 9 December 2026
+
+### Hardware Assembly and Testing
+- Soldered male header pins onto both sides of the STM32 Blue Pill board.
+- Checked the board after soldering and confirmed that the onboard LED was blinking.
+- Reconnected the ST-LINK V2 and confirmed that STM32CubeIDE/OpenOCD could detect the STM32F103C8T6.
+- OpenOCD successfully identified the Cortex-M3 processor and reported 128 KiB of flash memory.
+- Connected the CP2102 USB-to-UART adapter to the PC and confirmed that Windows detected it on COM8.
+
+### Current Status
+The onboard LED is working, and the ST-LINK connection is functional. UART communication with the PC has not been tested yet because female-to-female jumper wires are needed.
+
+### Next Steps
+- Connect the CP2102 to USART1.
+- Verify UART output at 115200 baud.
+- Interface the DHT11 temperature and humidity sensor.
+- Add MicroSD data storage.
