@@ -22,8 +22,10 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
-/* USER CODE END Includes */
+#include <stdio.h>
+#include <string.h>
 
+/* USER CODE END Includes */
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
 
@@ -57,8 +59,162 @@ static void MX_USART1_UART_Init(void);
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
-/* USER CODE END 0 */
+#define DHT11_PORT GPIOA
 
+#define DHT11_PIN GPIO_PIN_1
+
+static void DHT11_Pin_Output(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    GPIO_InitStruct.Pin = DHT11_PIN;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+
+    HAL_GPIO_Init(DHT11_PORT, &GPIO_InitStruct);
+}
+
+static void DHT11_Pin_Input(void)
+{
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    GPIO_InitStruct.Pin = DHT11_PIN;
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+
+    HAL_GPIO_Init(DHT11_PORT, &GPIO_InitStruct);
+}
+
+static void delay_us(uint32_t us)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t ticks = us * (HAL_RCC_GetHCLKFreq() / 1000000U);
+
+    while ((DWT->CYCCNT - start) < ticks)
+    {
+    }
+}
+
+
+static void DHT11_Start(void)
+{
+    DHT11_Pin_Output();
+
+    HAL_GPIO_WritePin(DHT11_PORT, DHT11_PIN, GPIO_PIN_RESET);
+    HAL_Delay(20);
+
+    HAL_GPIO_WritePin(DHT11_PORT, DHT11_PIN, GPIO_PIN_SET);
+    delay_us(30);
+
+    DHT11_Pin_Input();
+
+}
+
+static uint8_t DHT11_CheckResponse(void)
+{
+    uint32_t timeout = 0;
+
+    while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_SET)
+    {
+        if (++timeout > 100)
+            return 0;
+
+        delay_us(1);
+    }
+
+    timeout = 0;
+
+    while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_RESET)
+    {
+        if (++timeout > 100)
+            return 0;
+
+        delay_us(1);
+    }
+
+    timeout = 0;
+
+    while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_SET)
+    {
+        if (++timeout > 100)
+            return 0;
+
+        delay_us(1);
+    }
+
+    return 1;
+}
+
+
+
+static uint8_t DHT11_ReadBit(void)
+{
+    uint32_t timeout = 0;
+
+    while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_SET)
+    {
+        if (++timeout > 100)
+            return 0;
+
+        delay_us(1);
+    }
+
+    timeout = 0;
+
+    while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_RESET)
+    {
+        if (++timeout > 100)
+            return 0;
+
+        delay_us(1);
+    }
+
+    delay_us(40);
+
+    return (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_SET);
+}
+
+static uint8_t DHT11_ReadByte(void)
+{
+    uint8_t value = 0;
+
+    for (uint8_t i = 0; i < 8; i++)
+    {
+        value <<= 1;
+        value |= DHT11_ReadBit();
+    }
+
+    return value;
+}
+
+static uint8_t DHT11_ReadData(uint8_t data[5])
+{
+    DHT11_Start();
+
+    if (!DHT11_CheckResponse())
+    {
+        return 0;
+    }
+
+    for (uint8_t i = 0; i < 5; i++)
+    {
+        data[i] = DHT11_ReadByte();
+    }
+
+    uint8_t checksum =
+        (uint8_t)(data[0] + data[1] + data[2] + data[3]);
+
+    if (checksum != data[4])
+    {
+        return 0;
+    }
+
+    return 1;
+}
+
+
+/* USER CODE END 0 */
 /**
   * @brief  The application entry point.
   * @retval int
@@ -91,20 +247,42 @@ int main(void)
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
 
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-   while (1)
-   {
-      char msg[] = "STM32 UART Working\r\n";
+  while (1)
+  {
+    /* USER CODE END WHILE */
 
-      HAL_UART_Transmit(&huart1, (uint8_t *)msg, sizeof(msg) - 1, 1000);
+    /* USER CODE BEGIN 3 */
 
-      HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+	  uint8_t dht_data[5];
+	  char message[64];
 
-      HAL_Delay(500);
-   }
+	  if (DHT11_ReadData(dht_data))
+	  {
+	      snprintf(message, sizeof(message),
+	               "Temperature: %u C, Humidity: %u%%\r\n",
+	               dht_data[2], dht_data[0]);
+	  }
+	  else
+	  {
+	      snprintf(message, sizeof(message),
+	               "DHT11 read failed\r\n");
+	  }
+
+	  HAL_UART_Transmit(&huart1, (uint8_t *)message,
+	                    strlen(message), 1000);
+
+	  HAL_Delay(2000);
+
+  }
   /* USER CODE END 3 */
 }
 
@@ -200,12 +378,22 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
 
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_RESET);
+
   /*Configure GPIO pin : PC13 */
   GPIO_InitStruct.Pin = GPIO_PIN_13;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PA1 */
+  GPIO_InitStruct.Pin = GPIO_PIN_1;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
