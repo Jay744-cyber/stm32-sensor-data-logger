@@ -2,32 +2,42 @@
 
 ## About the Project
 
-This is my STM32 sensor data logger project. I am building it step by step to learn embedded systems and firmware development using the STM32F103C8T6 Blue Pill board.
+This project is a step-by-step embedded systems and firmware development project built around the **STM32F103C8T6 Blue Pill**. It reads temperature and humidity from a DHT11 sensor, prints the readings over UART, and saves them to a MicroSD card as a CSV file.
 
-The goal is to read temperature and humidity data from a DHT11 sensor, send the readings to a PC through UART, and later store the data on a MicroSD card.
+The project is being developed to practise Embedded C, STM32 HAL, GPIO, UART, SPI, FatFs file handling, and hardware debugging.
 
-## Current Progress
+## Current Status
 
-- Set up STM32CubeMX and STM32CubeIDE.
-- Created the initial STM32 project.
-- Generated the project code using STM32CubeMX.
-- Made the onboard LED blink successfully.
-- Configured USART1 for UART communication at 115200 baud.
-- Worked through build, flashing and debugging issues.
-- Connected the CP2102 USB-to-UART adapter.
-- Tested UART communication between the STM32 and PC using PuTTY.
-- Connected the DHT11 temperature and humidity sensor to the Blue Pill.
-- Implemented sensor reading and checksum validation.
-- Successfully received temperature and humidity readings through UART.
+**Working: DHT11 sensor readings are being logged to `DATA.CSV` on the MicroSD card.**
 
-### Sample Test Output
+The firmware successfully mounts the card, initializes the SD interface, creates the CSV header when the file is empty, reads the DHT11, and appends valid readings. Sensor read failures are reported over UART and are not written as data rows.
+
+### Verified UART Output
 
 ```text
-Temperature: 26°C
-Humidity: 67%
+STM32 Sensor Data Logger
+SD mount result: 0
+SD init status: 0
+CSV header result: 0
+Sensor logging started.
+Temperature: 28 C, Humidity: 60%
+CSV saved: 28 C, 60%
+Temperature: 28 C, Humidity: 59%
+CSV saved: 28 C, 59%
 ```
 
-*These are sample readings from a successful test.*
+The values above are example readings from a successful run. The actual readings depend on the environment. An occasional initial `DHT11 read failed` message was observed, followed by successful readings.
+
+### Example CSV Data
+
+```csv
+Temperature_C,Humidity_percent
+28,59
+28,60
+28,59
+```
+
+Earlier SD-card write tests left some `TEST,0` rows in the existing file. These are old test records, not DHT11 measurements.
 
 ## Hardware
 
@@ -35,7 +45,9 @@ Humidity: 67%
 - ST-LINK V2 programmer/debugger
 - CP2102 USB-to-UART adapter
 - DHT11 temperature and humidity sensor
-- SPI MicroSD card module (next stage)
+- SPI MicroSD card module
+- MicroSD card
+- Breadboard and jumper wires
 
 ## Software and Tools
 
@@ -43,35 +55,41 @@ Humidity: 67%
 - STM32CubeIDE
 - Embedded C
 - STM32 HAL library
-- OpenOCD
-- PuTTY
+- FatFs file system
+- SPI for MicroSD communication
+- USART1 UART communication
+- PuTTY for viewing serial output
 - Git and GitHub
 
-## Development Roadmap
+## Development Progress
 
-- [x] Set up the development environment
+- [x] Set up STM32CubeMX and STM32CubeIDE
 - [x] Create the STM32 project
-- [x] Run the first STM32 program
-- [x] Configure USART1 in STM32CubeMX
-- [x] Verify UART output on the PC
+- [x] Blink the onboard LED
+- [x] Configure USART1 for UART communication
+- [x] Verify UART output on the PC using PuTTY
 - [x] Interface the DHT11 sensor
-- [x] Read temperature and humidity
-- [x] Send sensor readings through UART
-- [ ] Interface the SPI MicroSD module
-- [ ] Store sensor readings on the MicroSD card
-- [ ] Test the complete data logging system
+- [x] Read temperature and humidity with checksum validation
+- [x] Print sensor readings over UART
+- [x] Interface and initialize the MicroSD card over SPI
+- [x] Mount the MicroSD card using FatFs
+- [x] Create the CSV header
+- [x] Append valid DHT11 readings to `DATA.CSV`
+- [x] Verify repeated readings and successful CSV writes
+- [ ] Improve robustness of DHT11 startup/read-failure handling
+- [ ] Clean up old `TEST,0` rows from the CSV file
+- [ ] Add further error handling and long-duration testing
 
-## Challenges and Learning
+## Learning and Troubleshooting
 
-During the initial setup, I faced issues with project building, ST-LINK connections, debugging and flashing the firmware. I worked through these problems step by step and documented the solutions for future reference.
+During development, I worked through STM32 project generation, build errors, ST-LINK flashing/debugging issues, UART setup, sensor timing, SPI communication, SD-card initialization, and FatFs file operations.
 
-I also learned how to configure UART communication, connect a USB-to-UART adapter, interface a DHT11 sensor and transmit sensor readings to a PC.
+I am documenting the project as it progresses and testing each stage on the hardware.
 
-## Project Status
+## Next Steps
 
-The LED blinking stage is complete. UART communication with the PC is working, and the DHT11 sensor is successfully providing temperature and humidity readings through UART.
+- Run longer logging tests and confirm the CSV remains valid.
+- Improve sensor startup reliability if needed.
+- Keep the wiring and firmware changes incremental so working functionality is preserved.
 
-The next stage is to interface the SPI MicroSD module and store the sensor readings for later use.
-
-This project is still under development. I am building it step by step to strengthen my understanding of Embedded C, STM32 peripherals, firmware development and hardware debugging.
-
+This project is under active development and is intended as a practical learning project for Embedded C, STM32 peripherals, firmware development, and hardware debugging.
