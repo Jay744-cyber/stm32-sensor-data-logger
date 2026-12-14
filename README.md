@@ -2,42 +2,46 @@
 
 ## About the Project
 
-This project is a step-by-step embedded systems and firmware development project built around the **STM32F103C8T6 Blue Pill**. It reads temperature and humidity from a DHT11 sensor, prints the readings over UART, and saves them to a MicroSD card as a CSV file.
+This is a practical embedded systems and firmware project built around the **STM32F103C8T6 Blue Pill**. It reads temperature and humidity from a DHT11 sensor, reports status over UART, and saves measurements to a MicroSD card as CSV data.
 
 The project is being developed to practise Embedded C, STM32 HAL, GPIO, UART, SPI, FatFs file handling, and hardware debugging.
 
 ## Current Status
 
-**Working: DHT11 sensor readings are being logged to `DATA.CSV` on the MicroSD card.**
+**Working:** DHT11 readings are being logged to a MicroSD card using SPI and FatFs. The firmware mounts the card, creates a CSV header, reads the sensor, and appends valid measurements. Sensor read failures are reported and are not saved as measurement rows.
 
-The firmware successfully mounts the card, initializes the SD interface, creates the CSV header when the file is empty, reads the DHT11, and appends valid readings. Sensor read failures are reported over UART and are not written as data rows.
+A timestamped CSV prototype has also been tested using elapsed time since the STM32 starts. The next planned improvement is to synchronize the STM32 clock from the laptop over UART so records can include the actual date and time.
 
-### Verified UART Output
+## Timestamping
 
-```text
-STM32 Sensor Data Logger
-SD mount result: 0
-SD init status: 0
-CSV header result: 0
-Sensor logging started.
-Temperature: 28 C, Humidity: 60%
-CSV saved: 28 C, 60%
-Temperature: 28 C, Humidity: 59%
-CSV saved: 28 C, 59%
-```
+Timestamps make it possible to identify when each temperature and humidity measurement was recorded.
 
-The values above are example readings from a successful run. The actual readings depend on the environment. An occasional initial `DHT11 read failed` message was observed, followed by successful readings.
+### Current prototype: elapsed time
 
-### Example CSV Data
+The current timestamp prototype records elapsed time since the microcontroller starts, for example:
 
 ```csv
-Temperature_C,Humidity_percent
-28,59
-28,60
-28,59
+Time,Temperature_C,Humidity_Percent
+00:00:02,26,47
+00:00:04,26,47
+00:00:06,26,47
 ```
 
-Earlier SD-card write tests left some `TEST,0` rows in the existing file. These are old test records, not DHT11 measurements.
+This is useful for measuring intervals between samples, but it is **not real calendar time**. The elapsed-time counter restarts when the STM32 is restarted or loses power.
+
+### Planned improvement: laptop date and time
+
+The next step is to send the laptop's current date and time to the STM32 through the **CP2102 USB-to-UART adapter**. The STM32 can use that received time as a baseline and advance it using its millisecond tick counter while logging continues.
+
+The intended CSV format is:
+
+```csv
+Date,Time,Temperature_C,Humidity_Percent
+2026-12-14,21:50:30,26,47
+2026-12-14,21:50:32,26,47
+```
+
+The dates and readings above are examples of the intended format, not a claim that laptop-time synchronization has already been tested. Without a real-time clock (RTC) and backup power, the STM32 will need to receive the laptop time again after a restart or power loss. The laptop-to-STM32 time synchronization feature is **planned and not yet verified**.
 
 ## Hardware
 
@@ -59,6 +63,7 @@ Earlier SD-card write tests left some `TEST,0` rows in the existing file. These 
 - SPI for MicroSD communication
 - USART1 UART communication
 - PuTTY for viewing serial output
+- Python (planned for sending laptop date/time over serial)
 - Git and GitHub
 
 ## Development Progress
@@ -68,28 +73,29 @@ Earlier SD-card write tests left some `TEST,0` rows in the existing file. These 
 - [x] Blink the onboard LED
 - [x] Configure USART1 for UART communication
 - [x] Verify UART output on the PC using PuTTY
-- [x] Interface the DHT11 sensor
-- [x] Read temperature and humidity with checksum validation
+- [x] Interface the DHT11 sensor and read temperature/humidity with checksum validation
 - [x] Print sensor readings over UART
 - [x] Interface and initialize the MicroSD card over SPI
-- [x] Mount the MicroSD card using FatFs
-- [x] Create the CSV header
-- [x] Append valid DHT11 readings to `DATA.CSV`
-- [x] Verify repeated readings and successful CSV writes
+- [x] Mount the SD card using FatFs
+- [x] Create the CSV header and append valid DHT11 readings
+- [x] Test timestamped CSV records using elapsed time since startup
+- [ ] Synchronize the STM32 timestamp with laptop date/time over UART
+- [ ] Test timestamp accuracy across longer logging sessions
 - [ ] Improve robustness of DHT11 startup/read-failure handling
-- [ ] Clean up old `TEST,0` rows from the CSV file
 - [ ] Add further error handling and long-duration testing
 
 ## Learning and Troubleshooting
 
-During development, I worked through STM32 project generation, build errors, ST-LINK flashing/debugging issues, UART setup, sensor timing, SPI communication, SD-card initialization, and FatFs file operations.
+Development has included STM32 project generation, build errors, ST-LINK flashing/debugging issues, UART setup, sensor timing, SPI communication, SD-card initialization, FatFs file operations, and timestamp formatting.
 
-I am documenting the project as it progresses and testing each stage on the hardware.
+The project is documented incrementally, with hardware changes and firmware features tested step by step.
 
 ## Next Steps
 
-- Run longer logging tests and confirm the CSV remains valid.
-- Improve sensor startup reliability if needed.
-- Keep the wiring and firmware changes incremental so working functionality is preserved.
+1. Connect the CP2102 UART signals to the STM32 USART1 pins (TX and RX crossed, with a common ground).
+2. Create a small laptop-side Python script to send the current date and time over the serial port.
+3. Receive and validate the time on the STM32.
+4. Write date/time, temperature, and humidity into the CSV file.
+5. Test restart behaviour and longer logging sessions.
 
-This project is under active development and is intended as a practical learning project for Embedded C, STM32 peripherals, firmware development, and hardware debugging.
+This project is under active development and is intended as a hands-on learning project for Embedded C, STM32 peripherals, firmware development, and hardware debugging.
