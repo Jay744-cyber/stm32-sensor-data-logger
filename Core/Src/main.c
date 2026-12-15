@@ -1,436 +1,1259 @@
 /* USER CODE BEGIN Header */
+
 /**
+
   ******************************************************************************
+
   * @file           : main.c
-  * @brief          : Main program body
+
+  * @brief          : STM32 DHT11 Sensor Data Logger
+
   ******************************************************************************
-  * @attention
-  *
-  * Copyright (c) 2026 STMicroelectronics.
-  * All rights reserved.
-  *
-  * This software is licensed under terms that can be found in the LICENSE file
-  * in the root directory of this software component.
-  * If no LICENSE file comes with this software, it is provided AS-IS.
-  *
-  ******************************************************************************
+
   */
+
 /* USER CODE END Header */
+
 /* Includes ------------------------------------------------------------------*/
+
 #include "main.h"
 
+#include "fatfs.h"
+
+#include "sd_spi.h"
+
 /* Private includes ----------------------------------------------------------*/
+
 /* USER CODE BEGIN Includes */
 
 #include <stdio.h>
+
 #include <string.h>
+#include <stdint.h>
 
 /* USER CODE END Includes */
-/* Private typedef -----------------------------------------------------------*/
-/* USER CODE BEGIN PTD */
-
-/* USER CODE END PTD */
-
-/* Private define ------------------------------------------------------------*/
-/* USER CODE BEGIN PD */
-
-/* USER CODE END PD */
-
-/* Private macro -------------------------------------------------------------*/
-/* USER CODE BEGIN PM */
-
-/* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+
+SPI_HandleTypeDef hspi1;
+
 UART_HandleTypeDef huart1;
 
-/* USER CODE BEGIN PV */
-
-/* USER CODE END PV */
-
 /* Private function prototypes -----------------------------------------------*/
+
 void SystemClock_Config(void);
+
 static void MX_GPIO_Init(void);
+
 static void MX_USART1_UART_Init(void);
-/* USER CODE BEGIN PFP */
 
-/* USER CODE END PFP */
+static void MX_SPI1_Init(void);
 
-/* Private user code ---------------------------------------------------------*/
+/* Diagnostics defined in user_diskio.c */
+
+extern volatile uint8_t USER_SD_WriteError;
+
+extern volatile uint8_t USER_SD_DiskWriteStatus;
+
 /* USER CODE BEGIN 0 */
 
 #define DHT11_PORT GPIOA
 
-#define DHT11_PIN GPIO_PIN_1
+#define DHT11_PIN  GPIO_PIN_1
 
-static void DHT11_Pin_Output(void)
+#define CSV_FILENAME "DATA_DT.CSV"
+
+/* Laptop-synchronized clock baseline (seconds since 2000-01-01). */
+static uint64_t g_base_seconds = 0;
+static uint32_t g_time_sync_tick = 0;
+static void UART_Print(const char *message);
+
+static uint8_t IsLeapYear(uint32_t year)
 {
-    GPIO_InitTypeDef GPIO_InitStruct = {0};
-
-    GPIO_InitStruct.Pin = DHT11_PIN;
-    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
-    GPIO_InitStruct.Pull = GPIO_PULLUP;
-    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-
-    HAL_GPIO_Init(DHT11_PORT, &GPIO_InitStruct);
+    return ((year % 4U == 0U) &&
+            ((year % 100U != 0U) || (year % 400U == 0U)));
 }
 
-static void DHT11_Pin_Input(void)
+static uint8_t DaysInMonth(uint32_t year, uint32_t month)
 {
-    GPIO_InitTypeDef GPIO_InitStruct = {0};
-
-    GPIO_InitStruct.Pin = DHT11_PIN;
-    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-    GPIO_InitStruct.Pull = GPIO_PULLUP;
-
-    HAL_GPIO_Init(DHT11_PORT, &GPIO_InitStruct);
+    static const uint8_t days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if (month < 1U || month > 12U) return 0U;
+    if (month == 2U && IsLeapYear(year)) return 29U;
+    return days[month - 1U];
 }
 
-static void delay_us(uint32_t us)
+static uint8_t IsValidDateTime(uint32_t year, uint32_t month, uint32_t day,
+                               uint32_t hour, uint32_t minute, uint32_t second)
 {
-    uint32_t start = DWT->CYCCNT;
-    uint32_t ticks = us * (HAL_RCC_GetHCLKFreq() / 1000000U);
+    return (year >= 2000U && year <= 2099U &&
+            month >= 1U && month <= 12U &&
+            day >= 1U && day <= DaysInMonth(year, month) &&
+            hour <= 23U && minute <= 59U && second <= 59U);
+}
 
-    while ((DWT->CYCCNT - start) < ticks)
+static uint64_t DateTimeToSeconds(uint32_t year, uint32_t month, uint32_t day,
+                                  uint32_t hour, uint32_t minute, uint32_t second)
+{
+    uint64_t days = 0U;
+    for (uint32_t y = 2000U; y < year; y++)
+        days += IsLeapYear(y) ? 366U : 365U;
+    for (uint32_t m = 1U; m < month; m++)
+        days += DaysInMonth(year, m);
+    days += (uint64_t)(day - 1U);
+    return days * 86400ULL + (uint64_t)hour * 3600ULL +
+           (uint64_t)minute * 60ULL + second;
+}
+
+static void SecondsToDateTime(uint64_t value,
+                              uint32_t *year, uint32_t *month, uint32_t *day,
+                              uint32_t *hour, uint32_t *minute, uint32_t *second)
+{
+    uint64_t days = value / 86400ULL;
+    uint32_t rem = (uint32_t)(value % 86400ULL);
+    *year = 2000U;
+    while (days >= (IsLeapYear(*year) ? 366U : 365U) && *year < 2100U)
     {
+        days -= IsLeapYear(*year) ? 366U : 365U;
+        (*year)++;
+    }
+    *month = 1U;
+    while (*month < 12U && days >= DaysInMonth(*year, *month))
+    {
+        days -= DaysInMonth(*year, *month);
+        (*month)++;
+    }
+    *day = (uint32_t)days + 1U;
+    *hour = rem / 3600U;
+    *minute = (rem % 3600U) / 60U;
+    *second = rem % 60U;
+}
+
+/* Receive YYYY-MM-DD HH:MM:SS followed by newline from the laptop. */
+static uint8_t TimeSync_FromUART(void)
+{
+    char line[32];
+    uint8_t ch;
+    size_t length = 0U;
+    UART_Print("Waiting for laptop clock on USART1 (YYYY-MM-DD HH:MM:SS)...\r\n");
+
+    while (1)
+    {
+        if (HAL_UART_Receive(&huart1, &ch, 1U, 1000U) != HAL_OK)
+            continue;
+        if (ch == '\r')
+            continue;
+        if (ch == '\n')
+        {
+            line[length] = '\0';
+            if (length == 19U)
+            {
+                unsigned int year, month, day, hour, minute, second;
+                if (sscanf(line, "%4u-%2u-%2u %2u:%2u:%2u",
+                           &year, &month, &day, &hour, &minute, &second) == 6 &&
+                    IsValidDateTime(year, month, day, hour, minute, second))
+                {
+                    g_base_seconds = DateTimeToSeconds(
+                        year, month, day, hour, minute, second);
+                    g_time_sync_tick = HAL_GetTick();
+                    UART_Print("TIME_OK\r\n");
+                    return 1U;
+                }
+            }
+            length = 0U;
+            continue;
+        }
+        if (length < sizeof(line) - 1U)
+            line[length++] = (char)ch;
+        else
+            length = 0U;
     }
 }
 
+/* Send a string through UART. */
+
+static void UART_Print(const char *message)
+
+{
+
+    HAL_UART_Transmit(
+
+        &huart1,
+
+        (uint8_t *)message,
+
+        strlen(message),
+
+        HAL_MAX_DELAY
+
+    );
+
+}
+
+/* Configure DHT11 DATA as open-drain output. */
+
+static void DHT11_Pin_Output(void)
+
+{
+
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    GPIO_InitStruct.Pin = DHT11_PIN;
+
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_OD;
+
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+
+    HAL_GPIO_Init(DHT11_PORT, &GPIO_InitStruct);
+
+}
+
+/* Configure DHT11 DATA as input. */
+
+static void DHT11_Pin_Input(void)
+
+{
+
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+    GPIO_InitStruct.Pin = DHT11_PIN;
+
+    GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+
+    GPIO_InitStruct.Pull = GPIO_PULLUP;
+
+    HAL_GPIO_Init(DHT11_PORT, &GPIO_InitStruct);
+
+}
+
+/* Microsecond delay using the Cortex-M3 DWT counter. */
+
+static void delay_us(uint32_t us)
+
+{
+
+    uint32_t start = DWT->CYCCNT;
+
+    uint32_t ticks =
+
+        us * (HAL_RCC_GetHCLKFreq() / 1000000U);
+
+    while ((uint32_t)(DWT->CYCCNT - start) < ticks)
+
+    {
+
+    }
+
+}
+
+/* Send the DHT11 start signal. */
 
 static void DHT11_Start(void)
+
 {
+
     DHT11_Pin_Output();
 
-    HAL_GPIO_WritePin(DHT11_PORT, DHT11_PIN, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(
+
+        DHT11_PORT, DHT11_PIN, GPIO_PIN_RESET
+
+    );
+
     HAL_Delay(20);
 
-    HAL_GPIO_WritePin(DHT11_PORT, DHT11_PIN, GPIO_PIN_SET);
+    HAL_GPIO_WritePin(
+
+        DHT11_PORT, DHT11_PIN, GPIO_PIN_SET
+
+    );
+
     delay_us(30);
 
     DHT11_Pin_Input();
 
 }
 
+/* Check the DHT11 response pulses. */
+
 static uint8_t DHT11_CheckResponse(void)
+
 {
-    uint32_t timeout = 0;
+
+    uint32_t start;
+
+    /* Wait for DATA to go LOW. */
+
+    start = DWT->CYCCNT;
 
     while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_SET)
+
     {
-        if (++timeout > 100)
+
+        if ((uint32_t)(DWT->CYCCNT - start) >
+
+            (HAL_RCC_GetHCLKFreq() / 100000U))
+
+        {
+
             return 0;
 
-        delay_us(1);
+        }
+
     }
 
-    timeout = 0;
+    /* Wait for the LOW response pulse to end. */
+
+    start = DWT->CYCCNT;
 
     while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_RESET)
+
     {
-        if (++timeout > 100)
+
+        if ((uint32_t)(DWT->CYCCNT - start) >
+
+            (HAL_RCC_GetHCLKFreq() / 10000U))
+
+        {
+
             return 0;
 
-        delay_us(1);
+        }
+
     }
 
-    timeout = 0;
+    /* Wait for the HIGH response pulse to end. */
+
+    start = DWT->CYCCNT;
 
     while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_SET)
+
     {
-        if (++timeout > 100)
+
+        if ((uint32_t)(DWT->CYCCNT - start) >
+
+            (HAL_RCC_GetHCLKFreq() / 10000U))
+
+        {
+
             return 0;
 
-        delay_us(1);
+        }
+
     }
 
     return 1;
+
 }
 
-
+/* Read one bit from the DHT11. */
 
 static uint8_t DHT11_ReadBit(void)
+
 {
-    uint32_t timeout = 0;
+
+    uint32_t start;
+
+    /* Wait for a HIGH level to end. */
+
+    start = DWT->CYCCNT;
 
     while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_SET)
+
     {
-        if (++timeout > 100)
+
+        if ((uint32_t)(DWT->CYCCNT - start) >
+
+            (HAL_RCC_GetHCLKFreq() / 10000U))
+
+        {
+
             return 0;
 
-        delay_us(1);
+        }
+
     }
 
-    timeout = 0;
+    /* Wait for the bit's LOW pulse to end. */
+
+    start = DWT->CYCCNT;
 
     while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_RESET)
+
     {
-        if (++timeout > 100)
+
+        if ((uint32_t)(DWT->CYCCNT - start) >
+
+            (HAL_RCC_GetHCLKFreq() / 10000U))
+
+        {
+
             return 0;
 
-        delay_us(1);
+        }
+
     }
 
     delay_us(40);
 
     return (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_SET);
+
 }
 
+/* Read eight bits to form one byte. */
+
 static uint8_t DHT11_ReadByte(void)
+
 {
+
     uint8_t value = 0;
 
     for (uint8_t i = 0; i < 8; i++)
+
     {
+
         value <<= 1;
+
         value |= DHT11_ReadBit();
+
     }
 
     return value;
+
 }
 
+/*
+
+ * Read the five DHT11 bytes:
+
+ * data[0] = humidity integer
+
+ * data[1] = humidity decimal
+
+ * data[2] = temperature integer
+
+ * data[3] = temperature decimal
+
+ * data[4] = checksum
+
+ */
+
 static uint8_t DHT11_ReadData(uint8_t data[5])
+
 {
+
     DHT11_Start();
 
     if (!DHT11_CheckResponse())
+
     {
+
         return 0;
+
     }
 
     for (uint8_t i = 0; i < 5; i++)
+
     {
+
         data[i] = DHT11_ReadByte();
+
     }
 
     uint8_t checksum =
+
         (uint8_t)(data[0] + data[1] + data[2] + data[3]);
 
     if (checksum != data[4])
+
     {
+
         return 0;
+
     }
 
     return 1;
+
 }
 
+/* Print SD initialization status. */
+
+static void SD_PrintStatus(uint8_t status)
+
+{
+
+    char message[50];
+
+    snprintf(
+
+        message,
+
+        sizeof(message),
+
+        "SD init status: %u\r\n",
+
+        (unsigned int)status
+
+    );
+
+    UART_Print(message);
+
+}
+
+/*
+
+ * Create DATA.CSV and its header if the file is empty.
+
+ * Existing records are preserved.
+
+ */
+
+static FRESULT SD_EnsureCsvHeader(void)
+
+{
+
+    FRESULT result;
+
+    FRESULT close_result;
+
+    UINT bytes_written = 0;
+
+    char path[32];
+
+    const char header[] =
+
+        "Date,Time,Temperature_C,Humidity_Percent\r\n";
+
+    snprintf(
+
+        path,
+
+        sizeof(path),
+
+        "%s/%s",
+
+        USERPath,
+
+        CSV_FILENAME
+
+    );
+
+    result = f_open(
+
+        &USERFile,
+
+        path,
+
+        FA_OPEN_ALWAYS | FA_WRITE
+
+    );
+
+    if (result != FR_OK)
+
+    {
+
+        return result;
+
+    }
+
+    /* Write the header only when the file is empty. */
+
+    if (f_size(&USERFile) == 0)
+
+    {
+
+        result = f_write(
+
+            &USERFile,
+
+            header,
+
+            sizeof(header) - 1,
+
+            &bytes_written
+
+        );
+
+        if (result == FR_OK &&
+
+            bytes_written != sizeof(header) - 1)
+
+        {
+
+            result = FR_DISK_ERR;
+
+        }
+
+        if (result == FR_OK)
+
+        {
+
+            result = f_sync(&USERFile);
+
+        }
+
+    }
+
+    close_result = f_close(&USERFile);
+
+    if (result == FR_OK)
+
+    {
+
+        result = close_result;
+
+    }
+
+    return result;
+
+}
+
+/*
+
+ * Append one valid temperature/humidity reading with elapsed time to DATA_TM.CSV.
+
+ * The existing contents are never overwritten.
+
+ */
+
+static FRESULT SD_AppendReading(
+    uint8_t temperature,
+    uint8_t humidity
+)
+
+{
+
+    FRESULT result;
+
+    FRESULT sync_result = FR_OK;
+
+    FRESULT close_result;
+
+    UINT bytes_written = 0;
+
+    char path[32];
+
+    char row[64];
+
+    char message[100];
+
+    snprintf(
+
+        path,
+
+        sizeof(path),
+
+        "%s/%s",
+
+        USERPath,
+
+        CSV_FILENAME
+
+    );
+
+    uint32_t year, month, day, hour, minute, second;
+    uint64_t current_seconds = g_base_seconds +
+        (uint64_t)((uint32_t)(HAL_GetTick() - g_time_sync_tick) / 1000U);
+    SecondsToDateTime(current_seconds, &year, &month, &day,
+                       &hour, &minute, &second);
+
+    int row_length = snprintf(
+        row,
+        sizeof(row),
+        "%04lu-%02lu-%02lu,%02lu:%02lu:%02lu,%u,%u\r\n",
+        (unsigned long)year,
+        (unsigned long)month,
+        (unsigned long)day,
+        (unsigned long)hour,
+        (unsigned long)minute,
+        (unsigned long)second,
+        (unsigned int)temperature,
+        (unsigned int)humidity
+    );
+
+    if (row_length < 0 || (size_t)row_length >= sizeof(row))
+
+    {
+
+        return FR_INVALID_PARAMETER;
+
+    }
+
+    result = f_open(
+
+        &USERFile,
+
+        path,
+
+        FA_OPEN_ALWAYS | FA_WRITE
+
+    );
+
+    if (result != FR_OK)
+
+    {
+
+        snprintf(
+
+            message,
+
+            sizeof(message),
+
+            "CSV open failed: %d\r\n",
+
+            (int)result
+
+        );
+
+        UART_Print(message);
+
+        return result;
+
+    }
+
+    /* Seek to the end before appending the new record. */
+
+    result = f_lseek(&USERFile, f_size(&USERFile));
+
+    if (result == FR_OK)
+
+    {
+
+        USER_SD_WriteError = 0;
+
+        USER_SD_DiskWriteStatus = 255;
+
+        result = f_write(
+
+            &USERFile,
+
+            row,
+
+            (UINT)row_length,
+
+            &bytes_written
+
+        );
+
+    }
+
+    if (result == FR_OK && bytes_written != (UINT)row_length)
+
+    {
+
+        result = FR_DISK_ERR;
+
+    }
+
+    if (result == FR_OK)
+
+    {
+
+        sync_result = f_sync(&USERFile);
+
+        if (sync_result != FR_OK)
+
+        {
+
+            result = sync_result;
+
+        }
+
+    }
+
+    close_result = f_close(&USERFile);
+
+    if (result == FR_OK && close_result != FR_OK)
+
+    {
+
+        result = close_result;
+
+    }
+
+    if (result == FR_OK)
+
+    {
+
+        snprintf(
+
+            message,
+
+            sizeof(message),
+
+            "CSV saved: %u C, %u%%\r\n",
+
+            (unsigned int)temperature,
+
+            (unsigned int)humidity
+
+        );
+
+        UART_Print(message);
+
+    }
+
+    else
+
+    {
+
+        snprintf(
+
+            message,
+
+            sizeof(message),
+
+            "CSV write failed: %d, bytes: %u\r\n",
+
+            (int)result,
+
+            (unsigned int)bytes_written
+
+        );
+
+        UART_Print(message);
+
+        snprintf(
+
+            message,
+
+            sizeof(message),
+
+            "SD write error: %u, disk status: %u\r\n",
+
+            (unsigned int)USER_SD_WriteError,
+
+            (unsigned int)USER_SD_DiskWriteStatus
+
+        );
+
+        UART_Print(message);
+
+    }
+
+    return result;
+
+}
 
 /* USER CODE END 0 */
+
 /**
-  * @brief  The application entry point.
+
+  * @brief The application entry point.
+
   * @retval int
+
   */
+
 int main(void)
+
 {
 
-  /* USER CODE BEGIN 1 */
+    HAL_Init();
 
-  /* USER CODE END 1 */
+    SystemClock_Config();
 
-  /* MCU Configuration--------------------------------------------------------*/
+    MX_GPIO_Init();
 
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
-  HAL_Init();
+    MX_USART1_UART_Init();
 
-  /* USER CODE BEGIN Init */
+    MX_SPI1_Init();
 
-  /* USER CODE END Init */
+    MX_FATFS_Init();
 
-  /* Configure the system clock */
-  SystemClock_Config();
+    /* Enable DWT for microsecond timing. */
 
-  /* USER CODE BEGIN SysInit */
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
 
-  /* USER CODE END SysInit */
+    DWT->CYCCNT = 0;
 
-  /* Initialize all configured peripherals */
-  MX_GPIO_Init();
-  MX_USART1_UART_Init();
-  /* USER CODE BEGIN 2 */
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 
-  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-  DWT->CYCCNT = 0;
-  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    UART_Print("\r\nSTM32 Sensor Data Logger\r\n");
 
+    /* Synchronize the laptop date/time before logging. */
+    TimeSync_FromUART();
 
-  /* USER CODE END 2 */
+    /* Mount the SD card. */
 
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
-  while (1)
-  {
-    /* USER CODE END WHILE */
+    FRESULT mount_result =
 
-    /* USER CODE BEGIN 3 */
+        f_mount(&USERFatFS, USERPath, 1);
 
-	  uint8_t dht_data[5];
-	  char message[64];
+    char message[100];
 
-	  if (DHT11_ReadData(dht_data))
-	  {
-	      snprintf(message, sizeof(message),
-	               "Temperature: %u C, Humidity: %u%%\r\n",
-	               dht_data[2], dht_data[0]);
-	  }
-	  else
-	  {
-	      snprintf(message, sizeof(message),
-	               "DHT11 read failed\r\n");
-	  }
+    snprintf(
 
-	  HAL_UART_Transmit(&huart1, (uint8_t *)message,
-	                    strlen(message), 1000);
+        message,
 
-	  HAL_Delay(2000);
+        sizeof(message),
 
-  }
-  /* USER CODE END 3 */
+        "SD mount result: %d\r\n",
+
+        (int)mount_result
+
+    );
+
+    UART_Print(message);
+
+    if (mount_result != FR_OK)
+
+    {
+
+        UART_Print("SD mount failed. Logging stopped.\r\n");
+
+        while (1)
+
+        {
+
+            HAL_Delay(1000);
+
+        }
+
+    }
+
+    /* Initialize the SD SPI driver. */
+
+    uint8_t sd_status = SD_SPI_Init();
+
+    SD_PrintStatus(sd_status);
+
+    if (sd_status != 0)
+
+    {
+
+        UART_Print("SD initialization failed. Logging stopped.\r\n");
+
+        while (1)
+
+        {
+
+            HAL_Delay(1000);
+
+        }
+
+    }
+
+    /* Create the CSV header if required. */
+
+    FRESULT header_result = SD_EnsureCsvHeader();
+
+    snprintf(
+
+        message,
+
+        sizeof(message),
+
+        "CSV header result: %d\r\n",
+
+        (int)header_result
+
+    );
+
+    UART_Print(message);
+
+    if (header_result != FR_OK)
+
+    {
+
+        UART_Print("CSV preparation failed. Logging stopped.\r\n");
+
+        while (1)
+
+        {
+
+            HAL_Delay(1000);
+
+        }
+
+    }
+
+    UART_Print("Sensor logging started.\r\n");
+
+    /* Main logging loop. */
+
+    while (1)
+
+    {
+
+        uint8_t dht_data[5];
+
+        if (DHT11_ReadData(dht_data))
+
+        {
+
+            uint8_t humidity = dht_data[0];
+
+            uint8_t temperature = dht_data[2];
+
+            snprintf(
+
+                message,
+
+                sizeof(message),
+
+                "Temperature: %u C, Humidity: %u%%\r\n",
+
+                (unsigned int)temperature,
+
+                (unsigned int)humidity
+
+            );
+
+            UART_Print(message);
+
+            /* Save each valid reading to the SD card. */
+
+            SD_AppendReading(temperature, humidity);
+
+        }
+
+        else
+
+        {
+
+            UART_Print("DHT11 read failed; no row saved.\r\n");
+
+        }
+
+        /* DHT11 readings are taken approximately every 2 seconds. */
+
+        HAL_Delay(2000);
+
+    }
+
 }
 
 /**
+
   * @brief System Clock Configuration
+
   * @retval None
+
   */
+
 void SystemClock_Config(void)
+
 {
-  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
-  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
-  /** Initializes the RCC Oscillators according to the specified parameters
-  * in the RCC_OscInitTypeDef structure.
-  */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
-  RCC_OscInitStruct.HSEState = RCC_HSE_ON;
-  RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
-  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
-  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
-  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
-  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9;
-  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
-  {
-    Error_Handler();
-  }
+    RCC_OscInitTypeDef RCC_OscInitStruct = {0};
 
-  /** Initializes the CPU, AHB and APB buses clocks
-  */
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
-                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
-  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
-  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
-  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
-  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+    RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
-  {
-    Error_Handler();
-  }
+    RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+
+    RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+
+    RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
+
+    RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+
+    RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+
+    RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+
+    RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9;
+
+    if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+
+    {
+
+        Error_Handler();
+
+    }
+
+    RCC_ClkInitStruct.ClockType =
+
+        RCC_CLOCKTYPE_HCLK |
+
+        RCC_CLOCKTYPE_SYSCLK |
+
+        RCC_CLOCKTYPE_PCLK1 |
+
+        RCC_CLOCKTYPE_PCLK2;
+
+    RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+
+    RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+
+    RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+
+    RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+    if (HAL_RCC_ClockConfig(
+
+            &RCC_ClkInitStruct,
+
+            FLASH_LATENCY_2) != HAL_OK)
+
+    {
+
+        Error_Handler();
+
+    }
+
 }
 
 /**
+
+  * @brief SPI1 Initialization Function
+
+  */
+
+static void MX_SPI1_Init(void)
+
+{
+
+    hspi1.Instance = SPI1;
+
+    hspi1.Init.Mode = SPI_MODE_MASTER;
+
+    hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+    hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+
+    hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+
+    hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
+
+    hspi1.Init.NSS = SPI_NSS_SOFT;
+
+    hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_256;
+
+    hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+
+    hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+
+    hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+
+    hspi1.Init.CRCPolynomial = 10;
+
+    if (HAL_SPI_Init(&hspi1) != HAL_OK)
+
+    {
+
+        Error_Handler();
+
+    }
+
+}
+
+/**
+
   * @brief USART1 Initialization Function
-  * @param None
-  * @retval None
+
   */
+
 static void MX_USART1_UART_Init(void)
+
 {
 
-  /* USER CODE BEGIN USART1_Init 0 */
+    huart1.Instance = USART1;
 
-  /* USER CODE END USART1_Init 0 */
+    huart1.Init.BaudRate = 115200;
 
-  /* USER CODE BEGIN USART1_Init 1 */
+    huart1.Init.WordLength = UART_WORDLENGTH_8B;
 
-  /* USER CODE END USART1_Init 1 */
-  huart1.Instance = USART1;
-  huart1.Init.BaudRate = 115200;
-  huart1.Init.WordLength = UART_WORDLENGTH_8B;
-  huart1.Init.StopBits = UART_STOPBITS_1;
-  huart1.Init.Parity = UART_PARITY_NONE;
-  huart1.Init.Mode = UART_MODE_TX_RX;
-  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
-  if (HAL_UART_Init(&huart1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN USART1_Init 2 */
+    huart1.Init.StopBits = UART_STOPBITS_1;
 
-  /* USER CODE END USART1_Init 2 */
+    huart1.Init.Parity = UART_PARITY_NONE;
+
+    huart1.Init.Mode = UART_MODE_TX_RX;
+
+    huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+
+    huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+
+    if (HAL_UART_Init(&huart1) != HAL_OK)
+
+    {
+
+        Error_Handler();
+
+    }
 
 }
 
 /**
+
   * @brief GPIO Initialization Function
-  * @param None
-  * @retval None
+
   */
+
 static void MX_GPIO_Init(void)
+
 {
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
-  /* USER CODE BEGIN MX_GPIO_Init_1 */
 
-  /* USER CODE END MX_GPIO_Init_1 */
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
 
-  /* GPIO Ports Clock Enable */
-  __HAL_RCC_GPIOC_CLK_ENABLE();
-  __HAL_RCC_GPIOD_CLK_ENABLE();
-  __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOC_CLK_ENABLE();
 
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
+    __HAL_RCC_GPIOD_CLK_ENABLE();
 
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_RESET);
+    __HAL_RCC_GPIOA_CLK_ENABLE();
 
-  /*Configure GPIO pin : PC13 */
-  GPIO_InitStruct.Pin = GPIO_PIN_13;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET);
 
-  /*Configure GPIO pin : PA1 */
-  GPIO_InitStruct.Pin = GPIO_PIN_1;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_1, GPIO_PIN_RESET);
 
-  /* USER CODE BEGIN MX_GPIO_Init_2 */
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
 
-  /* USER CODE END MX_GPIO_Init_2 */
+    /* PC13 output. */
+
+    GPIO_InitStruct.Pin = GPIO_PIN_13;
+
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+    /* PA1 is switched between output and input by the DHT11 functions.
+
+       PA4 is the SD-card chip-select output. */
+
+    GPIO_InitStruct.Pin = GPIO_PIN_1 | GPIO_PIN_4;
+
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
 }
 
-/* USER CODE BEGIN 4 */
-
-/* USER CODE END 4 */
-
 /**
-  * @brief  This function is executed in case of error occurrence.
-  * @retval None
+
+  * @brief Error Handler
+
   */
+
 void Error_Handler(void)
+
 {
-  /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
-  __disable_irq();
-  while (1)
-  {
-  }
-  /* USER CODE END Error_Handler_Debug */
+
+    __disable_irq();
+
+    while (1)
+
+    {
+
+    }
+
 }
+
 #ifdef USE_FULL_ASSERT
-/**
-  * @brief  Reports the name of the source file and the source line number
-  *         where the assert_param error has occurred.
-  * @param  file: pointer to the source file name
-  * @param  line: assert_param error line source number
-  * @retval None
-  */
+
 void assert_failed(uint8_t *file, uint32_t line)
+
 {
-  /* USER CODE BEGIN 6 */
-  /* User can add his own implementation to report the file name and line number,
-     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
-  /* USER CODE END 6 */
+
+    /* Add optional assert reporting here. */
+
 }
-#endif /* USE_FULL_ASSERT */
+
+#endif
