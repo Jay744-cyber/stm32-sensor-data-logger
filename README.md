@@ -19,6 +19,8 @@ The timestamped logger was built successfully in STM32CubeIDE and tested on the 
 - [x] Verified multiple timestamped records were saved to the SD card.
 - [ ] Further long-duration and restart testing.
 
+See the [hardware validation log for 2026-12-15](docs/TEST_LOG_2026-12-15.md) for the test setup, observed results, and reproduction steps.
+
 DHT11 read failures can occasionally occur; failed readings are skipped and later valid readings continue to be logged.
 
 ## Timestamping: laptop date/time over UART
