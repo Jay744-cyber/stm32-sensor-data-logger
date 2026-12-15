@@ -61,7 +61,113 @@ extern volatile uint8_t USER_SD_DiskWriteStatus;
 
 #define DHT11_PIN  GPIO_PIN_1
 
-#define CSV_FILENAME "DATA_TM.CSV"
+#define CSV_FILENAME "DATA_DT.CSV"
+
+/* Laptop-synchronized clock baseline (seconds since 2000-01-01). */
+static uint64_t g_base_seconds = 0;
+static uint32_t g_time_sync_tick = 0;
+static void UART_Print(const char *message);
+
+static uint8_t IsLeapYear(uint32_t year)
+{
+    return ((year % 4U == 0U) &&
+            ((year % 100U != 0U) || (year % 400U == 0U)));
+}
+
+static uint8_t DaysInMonth(uint32_t year, uint32_t month)
+{
+    static const uint8_t days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if (month < 1U || month > 12U) return 0U;
+    if (month == 2U && IsLeapYear(year)) return 29U;
+    return days[month - 1U];
+}
+
+static uint8_t IsValidDateTime(uint32_t year, uint32_t month, uint32_t day,
+                               uint32_t hour, uint32_t minute, uint32_t second)
+{
+    return (year >= 2000U && year <= 2099U &&
+            month >= 1U && month <= 12U &&
+            day >= 1U && day <= DaysInMonth(year, month) &&
+            hour <= 23U && minute <= 59U && second <= 59U);
+}
+
+static uint64_t DateTimeToSeconds(uint32_t year, uint32_t month, uint32_t day,
+                                  uint32_t hour, uint32_t minute, uint32_t second)
+{
+    uint64_t days = 0U;
+    for (uint32_t y = 2000U; y < year; y++)
+        days += IsLeapYear(y) ? 366U : 365U;
+    for (uint32_t m = 1U; m < month; m++)
+        days += DaysInMonth(year, m);
+    days += (uint64_t)(day - 1U);
+    return days * 86400ULL + (uint64_t)hour * 3600ULL +
+           (uint64_t)minute * 60ULL + second;
+}
+
+static void SecondsToDateTime(uint64_t value,
+                              uint32_t *year, uint32_t *month, uint32_t *day,
+                              uint32_t *hour, uint32_t *minute, uint32_t *second)
+{
+    uint64_t days = value / 86400ULL;
+    uint32_t rem = (uint32_t)(value % 86400ULL);
+    *year = 2000U;
+    while (days >= (IsLeapYear(*year) ? 366U : 365U) && *year < 2100U)
+    {
+        days -= IsLeapYear(*year) ? 366U : 365U;
+        (*year)++;
+    }
+    *month = 1U;
+    while (*month < 12U && days >= DaysInMonth(*year, *month))
+    {
+        days -= DaysInMonth(*year, *month);
+        (*month)++;
+    }
+    *day = (uint32_t)days + 1U;
+    *hour = rem / 3600U;
+    *minute = (rem % 3600U) / 60U;
+    *second = rem % 60U;
+}
+
+/* Receive YYYY-MM-DD HH:MM:SS followed by newline from the laptop. */
+static uint8_t TimeSync_FromUART(void)
+{
+    char line[32];
+    uint8_t ch;
+    size_t length = 0U;
+    UART_Print("Waiting for laptop clock on USART1 (YYYY-MM-DD HH:MM:SS)...\r\n");
+
+    while (1)
+    {
+        if (HAL_UART_Receive(&huart1, &ch, 1U, 1000U) != HAL_OK)
+            continue;
+        if (ch == '\r')
+            continue;
+        if (ch == '\n')
+        {
+            line[length] = '\0';
+            if (length == 19U)
+            {
+                unsigned int year, month, day, hour, minute, second;
+                if (sscanf(line, "%4u-%2u-%2u %2u:%2u:%2u",
+                           &year, &month, &day, &hour, &minute, &second) == 6 &&
+                    IsValidDateTime(year, month, day, hour, minute, second))
+                {
+                    g_base_seconds = DateTimeToSeconds(
+                        year, month, day, hour, minute, second);
+                    g_time_sync_tick = HAL_GetTick();
+                    UART_Print("TIME_OK\r\n");
+                    return 1U;
+                }
+            }
+            length = 0U;
+            continue;
+        }
+        if (length < sizeof(line) - 1U)
+            line[length++] = (char)ch;
+        else
+            length = 0U;
+    }
+}
 
 /* Send a string through UART. */
 
@@ -417,7 +523,7 @@ static FRESULT SD_EnsureCsvHeader(void)
 
     const char header[] =
 
-        "Time,Temperature_C,Humidity_Percent\r\n";
+        "Date,Time,Temperature_C,Humidity_Percent\r\n";
 
     snprintf(
 
@@ -513,8 +619,7 @@ static FRESULT SD_EnsureCsvHeader(void)
 
 static FRESULT SD_AppendReading(
     uint8_t temperature,
-    uint8_t humidity,
-    uint32_t elapsed_seconds
+    uint8_t humidity
 )
 
 {
@@ -529,7 +634,7 @@ static FRESULT SD_AppendReading(
 
     char path[32];
 
-    char row[40];
+    char row[64];
 
     char message[100];
 
@@ -547,17 +652,22 @@ static FRESULT SD_AppendReading(
 
     );
 
-    uint32_t hours = elapsed_seconds / 3600U;
-    uint32_t minutes = (elapsed_seconds % 3600U) / 60U;
-    uint32_t seconds = elapsed_seconds % 60U;
+    uint32_t year, month, day, hour, minute, second;
+    uint64_t current_seconds = g_base_seconds +
+        (uint64_t)((uint32_t)(HAL_GetTick() - g_time_sync_tick) / 1000U);
+    SecondsToDateTime(current_seconds, &year, &month, &day,
+                       &hour, &minute, &second);
 
     int row_length = snprintf(
         row,
         sizeof(row),
-        "%02lu:%02lu:%02lu,%u,%u\r\n",
-        (unsigned long)hours,
-        (unsigned long)minutes,
-        (unsigned long)seconds,
+        "%04lu-%02lu-%02lu,%02lu:%02lu:%02lu,%u,%u\r\n",
+        (unsigned long)year,
+        (unsigned long)month,
+        (unsigned long)day,
+        (unsigned long)hour,
+        (unsigned long)minute,
+        (unsigned long)second,
         (unsigned int)temperature,
         (unsigned int)humidity
     );
@@ -762,6 +872,9 @@ int main(void)
 
     UART_Print("\r\nSTM32 Sensor Data Logger\r\n");
 
+    /* Synchronize the laptop date/time before logging. */
+    TimeSync_FromUART();
+
     /* Mount the SD card. */
 
     FRESULT mount_result =
@@ -892,7 +1005,7 @@ int main(void)
 
             /* Save each valid reading to the SD card. */
 
-            SD_AppendReading(temperature, humidity, HAL_GetTick() / 1000U);
+            SD_AppendReading(temperature, humidity);
 
         }
 
