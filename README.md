@@ -1,39 +1,54 @@
 # STM32 Sensor Data Logger
 
-## About the Project
+## About the project
 
-This embedded firmware project uses an **STM32F103C8T6 Blue Pill** to read temperature and humidity from a DHT11 sensor, print diagnostics over UART, and save valid measurements to a MicroSD card using SPI and FatFs.
+An STM32F103C8T6 Blue Pill reads temperature and humidity from a DHT11 sensor and logs readings to a MicroSD card as CSV using SPI and FatFs. Diagnostic output and laptop time synchronization use USART1 UART.
 
-It is a hands-on project for Embedded C, STM32 HAL, GPIO, UART, SPI, FatFs, and firmware debugging.
+This project demonstrates Embedded C, STM32 HAL, GPIO, UART, SPI, FatFs, sensor interfacing, firmware debugging, and Python-based host communication.
 
-## Timestamping: laptop date and time over UART
+## Current verified status (2026-12-15)
 
-The firmware now includes a laptop-time synchronization path. At startup, the STM32 waits for a timestamp sent over USART1 in this format:
+The timestamped logger was built successfully in STM32CubeIDE and tested on the physical board.
+
+- [x] STM32 project builds without errors after the timestamp changes.
+- [x] USART1 UART communication at 115200 baud.
+- [x] Python helper sends the laptop's local date/time; STM32 replies `TIME_OK`.
+- [x] DHT11 temperature/humidity readings appear over UART.
+- [x] SPI MicroSD initialization and FatFs CSV writes succeed.
+- [x] Verified CSV rows contain date, time, temperature, and humidity, e.g. `2026-12-15,22:30:31,25,49`.
+- [x] Verified multiple timestamped records were saved to the SD card.
+- [ ] Further long-duration and restart testing.
+
+DHT11 read failures can occasionally occur; failed readings are skipped and later valid readings continue to be logged.
+
+## Timestamping: laptop date/time over UART
+
+The firmware waits at startup for a timestamp in this format:
 
 ```text
 YYYY-MM-DD HH:MM:SS
 ```
 
-The laptop helper script `laptop_time_sync.py` sends the computer's local date/time through a CP2102 USB-to-UART adapter. The STM32 validates the date/time, replies `TIME_OK`, then advances the baseline using `HAL_GetTick()` while the logger runs.
+The `laptop_time_sync.py` script sends the laptop's local date/time through a CP2102 USB-to-UART adapter. The STM32 validates the timestamp, replies `TIME_OK`, and advances the time baseline using `HAL_GetTick()` while logging.
 
-**Important:** These timestamp changes have been committed but have not yet been compiled or verified on the physical board. Build and test them in STM32CubeIDE before relying on the output.
+The MCU does not have a battery-backed real-time clock. **Run the laptop time-sync script after every reset or power cycle**, before expecting logging to start. The clock may drift slightly while running.
 
-### Intended CSV format
+## CSV format
 
-The timestamp firmware writes to `DATA_DT.CSV`:
+The firmware writes to `DATA_DT.CSV`:
 
 ```csv
 Date,Time,Temperature_C,Humidity_Percent
-2026-12-15,21:45:02,26,47
-2026-12-15,21:45:04,26,47
+2026-12-15,22:30:31,25,49
+2026-12-15,22:30:33,25,47
 ```
 
-The sample records above illustrate the format only. The STM32 uses its millisecond tick counter after synchronization; it does not have a battery-backed real-time clock. Re-send the laptop time after every MCU restart or power loss. Time accuracy can drift slightly with the MCU clock.
+These rows illustrate the format and are examples from a successful hardware test; sensor values and timestamps vary.
 
 ## Hardware
 
 - STM32F103C8T6 Blue Pill
-- ST-LINK V2 programmer/debugger (used to power/program the board)
+- ST-LINK V2 programmer/debugger (programming/debugging and board power)
 - CP2102 USB-to-UART adapter
 - DHT11 temperature/humidity module
 - SPI MicroSD module and MicroSD card
@@ -41,58 +56,60 @@ The sample records above illustrate the format only. The STM32 uses its millisec
 
 ### UART wiring for time synchronization
 
-Use USART1 at **115200 baud, 8-N-1**:
+USART1 is configured for **115200 baud, 8 data bits, no parity, 1 stop bit (8-N-1)**.
 
 | CP2102 | STM32 Blue Pill |
 |---|---|
 | TXD | PA10 (USART1_RX) |
 | RXD | PA9 (USART1_TX) |
 | GND | GND |
-| VCC | **Leave disconnected**; keep the board powered by ST-LINK |
+| VCC | **Leave disconnected** for this setup; keep the board powered by ST-LINK |
 
-TX and RX are crossed. The CP2102 and Blue Pill must share ground. Do not connect the adapter's 5 V/VCC pin for this setup.
+TX and RX are crossed, and the CP2102 and Blue Pill must share ground. Do not connect the adapter's VCC/5 V pin for this setup.
+
+### Other connections
+
+- DHT11 data: PA1.
+- SPI MicroSD wiring and chip-select pin must match the project's `sd_spi.c` / `sd_spi.h` configuration.
 
 ## Software
 
 - STM32CubeMX and STM32CubeIDE
 - STM32 HAL and FatFs
 - Python 3
-- `pyserial` Python package
+- `pyserial`
 - Git and GitHub
 
-## Run the laptop time sender
+## Run the laptop time sender (Windows)
 
 1. Connect the CP2102 using the wiring table above.
-2. Close PuTTY or any other program currently using COM8.
-3. Install pyserial in Windows Terminal or Command Prompt:
+2. Close Miniterm, PuTTY, or any other program currently using the serial port. A COM port is usually exclusive.
+3. Install pyserial if needed:
 
    ```powershell
    py -m pip install pyserial
    ```
 
-4. Run the script from the folder containing it:
+4. Open PowerShell or Command Prompt in the folder containing `laptop_time_sync.py`.
+5. Run:
 
    ```powershell
    py laptop_time_sync.py
    ```
 
-5. Build and flash the updated firmware. Start the script when the STM32 is waiting for the laptop clock. The script repeats the timestamp until the firmware replies `TIME_OK`.
+6. Wait for `TIME_OK` and `STM32 clock synchronized.`. Then close the script/allow it to exit and open a serial monitor at 115200 baud to inspect logger messages.
 
-If your adapter uses a different COM port, edit `PORT = "COM8"` in the Python script. A serial port normally cannot be open in PuTTY and Python at the same time.
+If the adapter uses a different COM port, change `PORT = "COM8"` in the Python script. Do not run the Python sender and a serial monitor on the same COM port simultaneously.
 
-## Current development status
+## Repository files
 
-- [x] STM32 project setup and onboard LED blink
-- [x] USART1 UART output
-- [x] DHT11 read with checksum validation
-- [x] SPI MicroSD initialization
-- [x] FatFs mount and CSV append of valid readings
-- [x] Add laptop-time receiver and calendar timestamp formatting in source
-- [x] Add Python laptop-time sender
-- [ ] Compile the new timestamp firmware in STM32CubeIDE
-- [ ] Verify UART time handshake and `TIME_OK` on hardware
-- [ ] Verify `DATA_DT.CSV` contains date/time and valid sensor rows
-- [ ] Test restart behaviour and longer logging sessions
-- [ ] Improve DHT11 startup/read-failure handling and long-run robustness
+- `main.c` — STM32 application firmware, including laptop timestamp receiver and CSV logging.
+- `laptop_time_sync.py` — sends the computer's local time over USB-UART.
+- STM32CubeIDE project files and supporting source files — retain the generated configuration, HAL/FatFs, and SD SPI driver files needed to build the project.
 
-This project is under active development. Treat the laptop-clock feature as **not yet hardware-tested** until the build and test checklist above is complete.
+## Next steps
+
+- Test repeated resets and power cycles with a fresh time synchronization each time.
+- Verify logging over a longer session.
+- Improve DHT11 startup/read-failure handling and long-run robustness.
+- Keep a backup of the known-working firmware before making changes.
