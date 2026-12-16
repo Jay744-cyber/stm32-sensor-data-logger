@@ -880,6 +880,9 @@ int main(void)
 
     {
 
+        /* Process laptop clock messages without blocking sensor logging. */
+        TimeSync_ProcessPendingUART();
+
         uint8_t dht_data[5];
 
         if (DHT11_ReadData(dht_data))
