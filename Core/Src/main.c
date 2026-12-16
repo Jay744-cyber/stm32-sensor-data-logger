@@ -799,63 +799,40 @@ int main(void)
 
     char message[100];
 
-    /* Initialize the SD SPI driver BEFORE asking FatFs to mount the card. */
-
-    uint8_t sd_status = SD_SPI_Init();
-
-    SD_PrintStatus(sd_status);
-
-    if (sd_status != 0)
-
-    {
-
-        UART_Print("SD initialization failed. Logging stopped.\r\n");
-
-        while (1)
-
-        {
-
-            HAL_Delay(1000);
-
-        }
-
-    }
-
-    /* Mount the SD card only after the SPI driver is initialized. */
-
+    /* Mount the SD card. */
     FRESULT mount_result = f_mount(&USERFatFS, USERPath, 1);
 
     snprintf(
-
         message,
-
         sizeof(message),
-
         "SD mount result: %d\r\n",
-
         (int)mount_result
-
     );
-
     UART_Print(message);
 
     if (mount_result != FR_OK)
-
     {
-
         UART_Print("SD mount failed. Logging stopped.\r\n");
-
         while (1)
-
         {
-
             HAL_Delay(1000);
-
         }
-
     }
 
-    /* Create the CSV header if required. */
+    /* Initialize the SD SPI driver. */
+    uint8_t sd_status = SD_SPI_Init();
+    SD_PrintStatus(sd_status);
+
+    if (sd_status != 0)
+    {
+        UART_Print("SD initialization failed. Logging stopped.\r\n");
+        while (1)
+        {
+            HAL_Delay(1000);
+        }
+    }
+
+        /* Create the CSV header if required. */
 
     FRESULT header_result = SD_EnsureCsvHeader();
 
