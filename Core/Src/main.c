@@ -49,12 +49,6 @@ static void MX_USART1_UART_Init(void);
 
 static void MX_SPI1_Init(void);
 
-/* Diagnostics defined in user_diskio.c */
-
-extern volatile uint8_t USER_SD_WriteError;
-
-extern volatile uint8_t USER_SD_DiskWriteStatus;
-
 /* USER CODE BEGIN 0 */
 
 #define DHT11_PORT GPIOA
@@ -732,9 +726,7 @@ static FRESULT SD_AppendReading(
     result = f_lseek(&USERFile, f_size(&USERFile));
     if (result == FR_OK)
     {
-        USER_SD_WriteError = 0U;
-        USER_SD_DiskWriteStatus = 255U;
-        result = f_write(&USERFile, row, (UINT)row_length, &bytes_written);
+result = f_write(&USERFile, row, (UINT)row_length, &bytes_written);
     }
 
     if (result == FR_OK && bytes_written != (UINT)row_length)
@@ -758,11 +750,7 @@ static FRESULT SD_AppendReading(
         snprintf(message, sizeof(message), "CSV write failed: %d, bytes: %u\r\n",
                  (int)result, (unsigned int)bytes_written);
         UART_Print(message);
-        snprintf(message, sizeof(message), "SD write error: %u, disk status: %u\r\n",
-                 (unsigned int)USER_SD_WriteError,
-                 (unsigned int)USER_SD_DiskWriteStatus);
-        UART_Print(message);
-    }
+}
 
     return result;
 }
