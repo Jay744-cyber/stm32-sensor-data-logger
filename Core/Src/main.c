@@ -66,6 +66,8 @@ extern volatile uint8_t USER_SD_DiskWriteStatus;
 /* Laptop-synchronized clock baseline (seconds since 2000-01-01). */
 static uint64_t g_base_seconds = 0;
 static uint32_t g_time_sync_tick = 0;
+static uint8_t g_time_synced = 0U;
+static uint32_t g_boot_tick = 0U;
 static void UART_Print(const char *message);
 
 static uint8_t IsLeapYear(uint32_t year)
@@ -128,26 +130,37 @@ static void SecondsToDateTime(uint64_t value,
     *second = rem % 60U;
 }
 
-/* Receive YYYY-MM-DD HH:MM:SS followed by newline from the laptop. */
+/* Receive laptop time for up to 30 seconds.
+ * Returns 1 when synchronized, or 0 when the timeout expires.
+ */
 static uint8_t TimeSync_FromUART(void)
 {
     char line[32];
     uint8_t ch;
     size_t length = 0U;
-    UART_Print("Waiting for laptop clock on USART1 (YYYY-MM-DD HH:MM:SS)...\r\n");
+    uint32_t start_tick = HAL_GetTick();
 
-    while (1)
+    UART_Print(
+        "Waiting up to 30 seconds for laptop clock "
+        "(YYYY-MM-DD HH:MM:SS)...\r\n"
+    );
+
+    while ((uint32_t)(HAL_GetTick() - start_tick) < 30000U)
     {
-        if (HAL_UART_Receive(&huart1, &ch, 1U, 1000U) != HAL_OK)
+        if (HAL_UART_Receive(&huart1, &ch, 1U, 100U) != HAL_OK)
             continue;
+
         if (ch == '\r')
             continue;
+
         if (ch == '\n')
         {
             line[length] = '\0';
+
             if (length == 19U)
             {
                 unsigned int year, month, day, hour, minute, second;
+
                 if (sscanf(line, "%4u-%2u-%2u %2u:%2u:%2u",
                            &year, &month, &day, &hour, &minute, &second) == 6 &&
                     IsValidDateTime(year, month, day, hour, minute, second))
@@ -155,18 +168,27 @@ static uint8_t TimeSync_FromUART(void)
                     g_base_seconds = DateTimeToSeconds(
                         year, month, day, hour, minute, second);
                     g_time_sync_tick = HAL_GetTick();
+                    g_time_synced = 1U;
+
                     UART_Print("TIME_OK\r\n");
+                    UART_Print("Laptop clock synchronized.\r\n");
                     return 1U;
                 }
             }
+
             length = 0U;
             continue;
         }
+
         if (length < sizeof(line) - 1U)
             line[length++] = (char)ch;
         else
             length = 0U;
     }
+
+    g_time_synced = 0U;
+    UART_Print("TIME_SYNC_TIMEOUT: logging with UNSYNCED uptime.\r\n");
+    return 0U;
 }
 
 /* Send a string through UART. */
@@ -621,219 +643,95 @@ static FRESULT SD_AppendReading(
     uint8_t temperature,
     uint8_t humidity
 )
-
 {
-
     FRESULT result;
-
-    FRESULT sync_result = FR_OK;
-
     FRESULT close_result;
-
-    UINT bytes_written = 0;
-
+    UINT bytes_written = 0U;
     char path[32];
-
-    char row[64];
-
+    char row[96];
     char message[100];
+    int row_length;
 
-    snprintf(
+    snprintf(path, sizeof(path), "%s/%s", USERPath, CSV_FILENAME);
 
-        path,
+    if (g_time_synced)
+    {
+        uint32_t year, month, day, hour, minute, second;
+        uint64_t current_seconds = g_base_seconds +
+            (uint64_t)((uint32_t)(HAL_GetTick() - g_time_sync_tick) / 1000U);
 
-        sizeof(path),
+        SecondsToDateTime(current_seconds, &year, &month, &day,
+                          &hour, &minute, &second);
 
-        "%s/%s",
+        row_length = snprintf(
+            row, sizeof(row),
+            "%04lu-%02lu-%02lu,%02lu:%02lu:%02lu,%u,%u\r\n",
+            (unsigned long)year, (unsigned long)month, (unsigned long)day,
+            (unsigned long)hour, (unsigned long)minute, (unsigned long)second,
+            (unsigned int)temperature, (unsigned int)humidity);
+    }
+    else
+    {
+        uint32_t uptime = (uint32_t)(HAL_GetTick() - g_boot_tick) / 1000U;
+        uint32_t hours = uptime / 3600U;
+        uint32_t minutes = (uptime % 3600U) / 60U;
+        uint32_t seconds = uptime % 60U;
 
-        USERPath,
-
-        CSV_FILENAME
-
-    );
-
-    uint32_t year, month, day, hour, minute, second;
-    uint64_t current_seconds = g_base_seconds +
-        (uint64_t)((uint32_t)(HAL_GetTick() - g_time_sync_tick) / 1000U);
-    SecondsToDateTime(current_seconds, &year, &month, &day,
-                       &hour, &minute, &second);
-
-    int row_length = snprintf(
-        row,
-        sizeof(row),
-        "%04lu-%02lu-%02lu,%02lu:%02lu:%02lu,%u,%u\r\n",
-        (unsigned long)year,
-        (unsigned long)month,
-        (unsigned long)day,
-        (unsigned long)hour,
-        (unsigned long)minute,
-        (unsigned long)second,
-        (unsigned int)temperature,
-        (unsigned int)humidity
-    );
+        row_length = snprintf(
+            row, sizeof(row),
+            "UNSYNCED,UPTIME+%02lu:%02lu:%02lu,%u,%u\r\n",
+            (unsigned long)hours, (unsigned long)minutes,
+            (unsigned long)seconds,
+            (unsigned int)temperature, (unsigned int)humidity);
+    }
 
     if (row_length < 0 || (size_t)row_length >= sizeof(row))
-
-    {
-
         return FR_INVALID_PARAMETER;
 
-    }
-
-    result = f_open(
-
-        &USERFile,
-
-        path,
-
-        FA_OPEN_ALWAYS | FA_WRITE
-
-    );
-
+    result = f_open(&USERFile, path, FA_OPEN_ALWAYS | FA_WRITE);
     if (result != FR_OK)
-
     {
-
-        snprintf(
-
-            message,
-
-            sizeof(message),
-
-            "CSV open failed: %d\r\n",
-
-            (int)result
-
-        );
-
+        snprintf(message, sizeof(message), "CSV open failed: %d\r\n", (int)result);
         UART_Print(message);
-
         return result;
-
     }
-
-    /* Seek to the end before appending the new record. */
 
     result = f_lseek(&USERFile, f_size(&USERFile));
-
     if (result == FR_OK)
-
     {
-
-        USER_SD_WriteError = 0;
-
-        USER_SD_DiskWriteStatus = 255;
-
-        result = f_write(
-
-            &USERFile,
-
-            row,
-
-            (UINT)row_length,
-
-            &bytes_written
-
-        );
-
+        USER_SD_WriteError = 0U;
+        USER_SD_DiskWriteStatus = 255U;
+        result = f_write(&USERFile, row, (UINT)row_length, &bytes_written);
     }
 
     if (result == FR_OK && bytes_written != (UINT)row_length)
-
-    {
-
         result = FR_DISK_ERR;
 
-    }
-
     if (result == FR_OK)
-
-    {
-
-        sync_result = f_sync(&USERFile);
-
-        if (sync_result != FR_OK)
-
-        {
-
-            result = sync_result;
-
-        }
-
-    }
+        result = f_sync(&USERFile);
 
     close_result = f_close(&USERFile);
-
     if (result == FR_OK && close_result != FR_OK)
-
-    {
-
         result = close_result;
 
-    }
-
     if (result == FR_OK)
-
     {
-
-        snprintf(
-
-            message,
-
-            sizeof(message),
-
-            "CSV saved: %u C, %u%%\r\n",
-
-            (unsigned int)temperature,
-
-            (unsigned int)humidity
-
-        );
-
+        snprintf(message, sizeof(message), "CSV saved: %u C, %u%%\r\n",
+                 (unsigned int)temperature, (unsigned int)humidity);
         UART_Print(message);
-
     }
-
     else
-
     {
-
-        snprintf(
-
-            message,
-
-            sizeof(message),
-
-            "CSV write failed: %d, bytes: %u\r\n",
-
-            (int)result,
-
-            (unsigned int)bytes_written
-
-        );
-
+        snprintf(message, sizeof(message), "CSV write failed: %d, bytes: %u\r\n",
+                 (int)result, (unsigned int)bytes_written);
         UART_Print(message);
-
-        snprintf(
-
-            message,
-
-            sizeof(message),
-
-            "SD write error: %u, disk status: %u\r\n",
-
-            (unsigned int)USER_SD_WriteError,
-
-            (unsigned int)USER_SD_DiskWriteStatus
-
-        );
-
+        snprintf(message, sizeof(message), "SD write error: %u, disk status: %u\r\n",
+                 (unsigned int)USER_SD_WriteError,
+                 (unsigned int)USER_SD_DiskWriteStatus);
         UART_Print(message);
-
     }
 
     return result;
-
 }
 
 /* USER CODE END 0 */
@@ -851,6 +749,8 @@ int main(void)
 {
 
     HAL_Init();
+
+    g_boot_tick = HAL_GetTick();
 
     SystemClock_Config();
 
