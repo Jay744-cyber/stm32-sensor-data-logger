@@ -68,7 +68,13 @@ static uint64_t g_base_seconds = 0;
 static uint32_t g_time_sync_tick = 0;
 static uint8_t g_time_synced = 0U;
 static uint32_t g_boot_tick = 0U;
+static uint8_t g_uart_rx_byte = 0U;
+static char g_uart_line[32];
+static volatile uint8_t g_uart_line_ready = 0U;
+static volatile size_t g_uart_line_length = 0U;
 static void UART_Print(const char *message);
+static void TimeSync_StartUARTReceive(void);
+static void TimeSync_ProcessPendingUART(void);
 
 static uint8_t IsLeapYear(uint32_t year)
 {
@@ -130,65 +136,91 @@ static void SecondsToDateTime(uint64_t value,
     *second = rem % 60U;
 }
 
-/* Receive laptop time for up to 30 seconds.
- * Returns 1 when synchronized, or 0 when the timeout expires.
+/* Calculate weekday from the synchronized calendar date.
+ * Index 0 = Monday, ... index 6 = Sunday.
+ * 2000-01-01 was a Saturday (index 5).
  */
-static uint8_t TimeSync_FromUART(void)
+static const char *WeekdayFromDate(uint32_t year, uint32_t month, uint32_t day)
 {
-    char line[32];
-    uint8_t ch;
-    size_t length = 0U;
-    uint32_t start_tick = HAL_GetTick();
+    static const char *names[] = {
+        "Monday", "Tuesday", "Wednesday", "Thursday",
+        "Friday", "Saturday", "Sunday"
+    };
+    uint64_t days = DateTimeToSeconds(year, month, day, 0U, 0U, 0U) / 86400ULL;
+    return names[(days + 5ULL) % 7ULL];
+}
 
-    UART_Print(
-        "Waiting up to 30 seconds for laptop clock "
-        "(YYYY-MM-DD HH:MM:SS)...\r\n"
-    );
+/* Arm one-byte interrupt reception. */
+static void TimeSync_StartUARTReceive(void)
+{
+    if (HAL_UART_Receive_IT(&huart1, &g_uart_rx_byte, 1U) != HAL_OK)
+        UART_Print("UART receive interrupt could not be started.\r\n");
+}
 
-    while ((uint32_t)(HAL_GetTick() - start_tick) < 30000U)
+/* Collect a timestamp line in interrupt context without blocking the main loop. */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance != USART1)
+        return;
+
+    char ch = (char)g_uart_rx_byte;
+
+    if (g_uart_line_ready == 0U)
     {
-        if (HAL_UART_Receive(&huart1, &ch, 1U, 100U) != HAL_OK)
-            continue;
-
         if (ch == '\r')
-            continue;
-
-        if (ch == '\n')
         {
-            line[length] = '\0';
-
-            if (length == 19U)
-            {
-                unsigned int year, month, day, hour, minute, second;
-
-                if (sscanf(line, "%4u-%2u-%2u %2u:%2u:%2u",
-                           &year, &month, &day, &hour, &minute, &second) == 6 &&
-                    IsValidDateTime(year, month, day, hour, minute, second))
-                {
-                    g_base_seconds = DateTimeToSeconds(
-                        year, month, day, hour, minute, second);
-                    g_time_sync_tick = HAL_GetTick();
-                    g_time_synced = 1U;
-
-                    UART_Print("TIME_OK\r\n");
-                    UART_Print("Laptop clock synchronized.\r\n");
-                    return 1U;
-                }
-            }
-
-            length = 0U;
-            continue;
+            /* Ignore carriage return. */
         }
-
-        if (length < sizeof(line) - 1U)
-            line[length++] = (char)ch;
+        else if (ch == '\n')
+        {
+            g_uart_line[g_uart_line_length] = '\0';
+            g_uart_line_ready = 1U;
+        }
+        else if (g_uart_line_length < sizeof(g_uart_line) - 1U)
+        {
+            g_uart_line[g_uart_line_length++] = ch;
+        }
         else
-            length = 0U;
+        {
+            g_uart_line_length = 0U;
+        }
     }
 
-    g_time_synced = 0U;
-    UART_Print("TIME_SYNC_TIMEOUT: logging with UNSYNCED uptime.\r\n");
-    return 0U;
+    if (g_uart_line_ready == 0U)
+        (void)HAL_UART_Receive_IT(&huart1, &g_uart_rx_byte, 1U);
+}
+
+/* Parse a pending laptop timestamp outside interrupt context. */
+static void TimeSync_ProcessPendingUART(void)
+{
+    char line[sizeof(g_uart_line)];
+    unsigned int year, month, day, hour, minute, second;
+
+    if (g_uart_line_ready == 0U)
+        return;
+
+    memcpy(line, g_uart_line, sizeof(line));
+    line[sizeof(line) - 1U] = '\0';
+    g_uart_line_ready = 0U;
+    g_uart_line_length = 0U;
+
+    if (strlen(line) == 19U &&
+        sscanf(line, "%4u-%2u-%2u %2u:%2u:%2u",
+               &year, &month, &day, &hour, &minute, &second) == 6 &&
+        IsValidDateTime(year, month, day, hour, minute, second))
+    {
+        g_base_seconds = DateTimeToSeconds(year, month, day, hour, minute, second);
+        g_time_sync_tick = HAL_GetTick();
+        g_time_synced = 1U;
+        UART_Print("TIME_OK\r\n");
+        UART_Print("Laptop clock synchronized.\r\n");
+    }
+    else
+    {
+        UART_Print("TIME_INVALID: expected YYYY-MM-DD HH:MM:SS.\r\n");
+    }
+
+    TimeSync_StartUARTReceive();
 }
 
 /* Send a string through UART. */
@@ -545,7 +577,7 @@ static FRESULT SD_EnsureCsvHeader(void)
 
     const char header[] =
 
-        "Date,Time,Temperature_C,Humidity_Percent\r\n";
+        "Date,Weekday,Time,Temperature,Humidity\r\n";
 
     snprintf(
 
@@ -665,8 +697,9 @@ static FRESULT SD_AppendReading(
 
         row_length = snprintf(
             row, sizeof(row),
-            "%04lu-%02lu-%02lu,%02lu:%02lu:%02lu,%u,%u\r\n",
+            "%04lu-%02lu-%02lu,%s,%02lu:%02lu:%02lu,%u C,%u%%\r\n",
             (unsigned long)year, (unsigned long)month, (unsigned long)day,
+            WeekdayFromDate(year, month, day),
             (unsigned long)hour, (unsigned long)minute, (unsigned long)second,
             (unsigned int)temperature, (unsigned int)humidity);
     }
@@ -679,7 +712,7 @@ static FRESULT SD_AppendReading(
 
         row_length = snprintf(
             row, sizeof(row),
-            "UNSYNCED,UPTIME+%02lu:%02lu:%02lu,%u,%u\r\n",
+            "UNSYNCED,UNKNOWN,UPTIME+%02lu:%02lu:%02lu,%u C,%u%%\r\n",
             (unsigned long)hours, (unsigned long)minutes,
             (unsigned long)seconds,
             (unsigned int)temperature, (unsigned int)humidity);
@@ -772,8 +805,9 @@ int main(void)
 
     UART_Print("\r\nSTM32 Sensor Data Logger\r\n");
 
-    /* Synchronize the laptop date/time before logging. */
-    TimeSync_FromUART();
+    /* Receive laptop time asynchronously; do not block startup. */
+    TimeSync_StartUARTReceive();
+    UART_Print("UART time sync ready; logging can start without laptop time.\r\n");
 
     /* Mount the SD card. */
 
@@ -876,6 +910,9 @@ int main(void)
     while (1)
 
     {
+
+        /* Apply a laptop timestamp if one has arrived over USART1. */
+        TimeSync_ProcessPendingUART();
 
         uint8_t dht_data[5];
 
