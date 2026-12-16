@@ -797,13 +797,33 @@ int main(void)
     TimeSync_StartUARTReceive();
     UART_Print("UART time sync ready; logging can start without laptop time.\r\n");
 
-    /* Mount the SD card. */
-
-    FRESULT mount_result =
-
-        f_mount(&USERFatFS, USERPath, 1);
-
     char message[100];
+
+    /* Initialize the SD SPI driver BEFORE asking FatFs to mount the card. */
+
+    uint8_t sd_status = SD_SPI_Init();
+
+    SD_PrintStatus(sd_status);
+
+    if (sd_status != 0)
+
+    {
+
+        UART_Print("SD initialization failed. Logging stopped.\r\n");
+
+        while (1)
+
+        {
+
+            HAL_Delay(1000);
+
+        }
+
+    }
+
+    /* Mount the SD card only after the SPI driver is initialized. */
+
+    FRESULT mount_result = f_mount(&USERFatFS, USERPath, 1);
 
     snprintf(
 
@@ -824,28 +844,6 @@ int main(void)
     {
 
         UART_Print("SD mount failed. Logging stopped.\r\n");
-
-        while (1)
-
-        {
-
-            HAL_Delay(1000);
-
-        }
-
-    }
-
-    /* Initialize the SD SPI driver. */
-
-    uint8_t sd_status = SD_SPI_Init();
-
-    SD_PrintStatus(sd_status);
-
-    if (sd_status != 0)
-
-    {
-
-        UART_Print("SD initialization failed. Logging stopped.\r\n");
 
         while (1)
 
