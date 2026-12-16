@@ -198,6 +198,12 @@ void SysTick_Handler(void)
 /* please refer to the startup file (startup_stm32f1xx.s).                    */
 /******************************************************************************/
 
+/* USART1 interrupt handler for laptop timestamp reception. */
+void USART1_IRQHandler(void)
+{
+  HAL_UART_IRQHandler(&huart1);
+}
+
 /* USER CODE BEGIN 1 */
 
 /* USER CODE END 1 */
