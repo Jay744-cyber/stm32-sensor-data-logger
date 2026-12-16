@@ -61,7 +61,7 @@ extern volatile uint8_t USER_SD_DiskWriteStatus;
 
 #define DHT11_PIN  GPIO_PIN_1
 
-#define CSV_FILENAME "DATA_DT.CSV"
+#define CSV_FILENAME "DATA_WEEKDAY.CSV"
 
 /* Laptop-synchronized clock baseline (seconds since 2000-01-01). */
 static uint64_t g_base_seconds = 0;
