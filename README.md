@@ -25,7 +25,7 @@ DHT11 read failures can occasionally occur; failed readings are skipped and late
 
 ## Timestamping: laptop date/time over UART
 
-The firmware waits at startup for a timestamp in this format:
+At startup, the firmware waits up to 30 seconds for a timestamp in this format:
 
 ```text
 YYYY-MM-DD HH:MM:SS
@@ -33,7 +33,7 @@ YYYY-MM-DD HH:MM:SS
 
 The `laptop_time_sync.py` script sends the laptop's local date/time through a CP2102 USB-to-UART adapter. The STM32 validates the timestamp, replies `TIME_OK`, and advances the time baseline using `HAL_GetTick()` while logging.
 
-The MCU does not have a battery-backed real-time clock. **Run the laptop time-sync script after every reset or power cycle**, before expecting logging to start. The clock may drift slightly while running.
+If no valid timestamp arrives within 30 seconds, logging starts with fallback records marked `UNSYNCED` in the Date column and `UPTIME+HH:MM:SS` in the Time column. These are elapsed uptime values, not calendar timestamps. The MCU has no battery-backed RTC, so run the laptop time-sync script after each reset or power cycle when accurate date/time is required. The clock may drift slightly while running.
 
 ## CSV format
 
