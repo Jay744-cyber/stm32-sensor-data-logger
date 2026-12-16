@@ -1,78 +1,82 @@
 # STM32 Sensor Data Logger
 
-## About the project
+A practical embedded-systems project using an **STM32F103C8T6 Blue Pill**, a **DHT11 temperature/humidity sensor**, and an **SPI MicroSD card**. Sensor readings are saved as CSV through FatFs. The laptop sends its local date/time to the STM32 over USART1 UART so each reading can include a calendar timestamp and weekday.
 
-An STM32F103C8T6 Blue Pill reads temperature and humidity from a DHT11 sensor and logs readings to a MicroSD card as CSV using SPI and FatFs. Diagnostic output and laptop time synchronization use USART1 UART.
+## Latest verified hardware test — 2026-12-17
 
-This project demonstrates Embedded C, STM32 HAL, GPIO, UART, SPI, FatFs, sensor interfacing, firmware debugging, and Python-based host communication.
+The logger and laptop clock synchronization were tested on the physical board.
 
-## Current verified status (2026-12-15)
-
-The timestamped logger was built successfully in STM32CubeIDE and tested on the physical board.
-
-- [x] STM32 project builds without errors after the timestamp changes.
-- [x] USART1 UART communication at 115200 baud.
-- [x] Python helper sends the laptop's local date/time; STM32 replies `TIME_OK`.
-- [x] DHT11 temperature/humidity readings appear over UART.
-- [x] SPI MicroSD initialization and FatFs CSV writes succeed.
-- [x] Verified CSV rows contain date, time, temperature, and humidity, e.g. `2026-12-15,22:30:31,25,49`.
-- [x] Verified multiple timestamped records were saved to the SD card.
-- [ ] Further long-duration and restart testing.
-
-See the [hardware validation log for 2026-12-15](docs/TEST_LOG_2026-12-15.md) for the test setup, observed results, and reproduction steps.
-
-DHT11 read failures can occasionally occur; failed readings are skipped and later valid readings continue to be logged.
-
-## Timestamping: laptop date/time over UART
-
-At startup, the firmware waits up to 30 seconds for a timestamp in this format:
+Observed UART output:
 
 ```text
-YYYY-MM-DD HH:MM:SS
+UART time sync ready; logging can start without laptop time.
+SD mount result: 0
+SD init status: 0
+CSV header result: 0
+Sensor logging started.
+DHT11 read failed; no row saved.
+Temperature: 26 C, Humidity: 58%
+CSV saved: 26 C, 58%
+TIME_OK
+STM32 clock synchronized.
 ```
 
-The `laptop_time_sync.py` script sends the laptop's local date/time through a CP2102 USB-to-UART adapter. The STM32 validates the timestamp, replies `TIME_OK`, and advances the time baseline using `HAL_GetTick()` while logging.
+Verified:
+- [x] STM32 firmware builds successfully in STM32CubeIDE.
+- [x] FatFs mounts the MicroSD card successfully (`SD mount result: 0`).
+- [x] SD initialization and CSV header preparation succeed (both result `0`).
+- [x] DHT11 readings are printed and valid readings are saved to the SD card.
+- [x] Python time sender on Windows receives `TIME_OK`.
+- [x] The CSV contains `Date,Weekday,Time,Temperature,Humidity` columns and synced calendar rows.
+- [x] Each row is synced and the file is closed after writing, helping protect the data when powering down.
+- [ ] Longer-duration logging and repeated reset/power-cycle tests remain to be completed.
 
-If no valid timestamp arrives within 30 seconds, logging starts with fallback records marked `UNSYNCED` in the Date column and `UPTIME+HH:MM:SS` in the Time column. These are elapsed uptime values, not calendar timestamps. The MCU has no battery-backed RTC, so run the laptop time-sync script after each reset or power cycle when accurate date/time is required. The clock may drift slightly while running.
+See [the 2026-12-17 hardware test log](docs/TEST_LOG_2026-12-17.md) and [sample CSV output](examples/WEEKDAY_sample.CSV).
+
+Occasional DHT11 read failures have been observed. The firmware skips failed readings and continues logging subsequent valid readings.
+
+## Features
+
+- DHT11 temperature and relative-humidity sensing.
+- SPI MicroSD card access using FatFs.
+- CSV logging with date, weekday, time, temperature, and humidity.
+- Laptop-local time synchronization over USART1 using a CP2102 USB-to-UART adapter.
+- UART diagnostic messages for SD mounting, initialization, sensor reads, and CSV writes.
+- Unsynchronized uptime fallback when no valid laptop time has been received.
 
 ## CSV format
 
-The firmware writes to `DATA_DT.CSV`:
+The working firmware currently uses `WEEKDAY.CSV` with this header:
 
 ```csv
-Date,Time,Temperature_C,Humidity_Percent
-2026-12-15,22:30:31,25,49
-2026-12-15,22:30:33,25,47
+Date,Weekday,Time,Temperature,Humidity
+2026-12-17,Thursday,00:49:20,25 C,59%
+2026-12-17,Thursday,00:49:22,25 C,59%
 ```
 
-These rows illustrate the format and are examples from a successful hardware test; sensor values and timestamps vary.
+These rows are representative examples from the uploaded hardware log; values and timestamps change during operation. Rows logged before the first time sync are marked `UNSYNCED,UNKNOWN,UPTIME+...`. The MCU does not have a battery-backed RTC, so run the time-sync script after every reset or power cycle when calendar timestamps are needed.
 
 ## Hardware
 
 - STM32F103C8T6 Blue Pill
-- ST-LINK V2 programmer/debugger (programming/debugging and board power)
+- ST-LINK V2 (programming/debugging and board power)
 - CP2102 USB-to-UART adapter
-- DHT11 temperature/humidity module
+- DHT11 three-pin module
 - SPI MicroSD module and MicroSD card
 - Breadboard and jumper wires
 
-### UART wiring for time synchronization
+### Known wiring
 
-USART1 is configured for **115200 baud, 8 data bits, no parity, 1 stop bit (8-N-1)**.
-
-| CP2102 | STM32 Blue Pill |
+| Signal | Connection |
 |---|---|
-| TXD | PA10 (USART1_RX) |
-| RXD | PA9 (USART1_TX) |
-| GND | GND |
-| VCC | **Leave disconnected** for this setup; keep the board powered by ST-LINK |
+| DHT11 DATA | PA1 |
+| CP2102 TXD | STM32 PA10 (USART1_RX) |
+| CP2102 RXD | STM32 PA9 (USART1_TX) |
+| CP2102 GND | STM32 GND |
+| CP2102 VCC | Leave disconnected in this setup; power Blue Pill through ST-LINK |
+| MicroSD CS | PA4 (as configured in firmware) |
 
-TX and RX are crossed, and the CP2102 and Blue Pill must share ground. Do not connect the adapter's VCC/5 V pin for this setup.
-
-### Other connections
-
-- DHT11 data: PA1.
-- SPI MicroSD wiring and chip-select pin must match the project's `sd_spi.c` / `sd_spi.h` configuration.
+USART1 uses **115200 baud, 8 data bits, no parity, 1 stop bit (8-N-1)**. UART TX and RX are crossed, and the CP2102 and Blue Pill share ground. Follow the actual `sd_spi.c` configuration for SPI clock/data pin wiring.
 
 ## Software
 
@@ -82,36 +86,38 @@ TX and RX are crossed, and the CP2102 and Blue Pill must share ground. Do not co
 - `pyserial`
 - Git and GitHub
 
-## Run the laptop time sender (Windows)
+## Run laptop time synchronization on Windows
 
-1. Connect the CP2102 using the wiring table above.
-2. Close Miniterm, PuTTY, or any other program currently using the serial port. A COM port is usually exclusive.
-3. Install pyserial if needed:
+1. Connect CP2102 TXD to PA10, RXD to PA9, and GND to GND. Leave CP2102 VCC disconnected.
+2. Close PuTTY, Miniterm, or any other program using the COM port.
+3. Install pyserial if required:
 
    ```powershell
    py -m pip install pyserial
    ```
 
-4. Open PowerShell or Command Prompt in the folder containing `laptop_time_sync.py`.
-5. Run:
+4. Open PowerShell in the folder containing `laptop_time_sync.py` and run:
 
    ```powershell
-   py laptop_time_sync.py
+   python laptop_time_sync.py
    ```
 
-6. Wait for `TIME_OK` and `STM32 clock synchronized.`. Then close the script/allow it to exit and open a serial monitor at 115200 baud to inspect logger messages.
+5. Confirm the output includes `TIME_OK` and `STM32 clock synchronized.`
 
-If the adapter uses a different COM port, change `PORT = "COM8"` in the Python script. Do not run the Python sender and a serial monitor on the same COM port simultaneously.
+The script currently uses `COM8` at `115200` baud. If Windows assigns a different COM port, update `PORT` in `laptop_time_sync.py`. Do not run a serial monitor and the time sender on the same COM port simultaneously.
 
-## Repository files
+## Repository layout
 
-- `main.c` — STM32 application firmware, including laptop timestamp receiver and CSV logging.
-- `laptop_time_sync.py` — sends the computer's local time over USB-UART.
-- STM32CubeIDE project files and supporting source files — retain the generated configuration, HAL/FatFs, and SD SPI driver files needed to build the project.
+- `Core/Src/main.c` — STM32 application firmware.
+- `laptop_time_sync.py` — Windows/Python laptop time sender.
+- `docs/TEST_LOG_2026-12-15.md` — earlier validation notes.
+- `docs/TEST_LOG_2026-12-17.md` — latest validation and result summary.
+- `examples/WEEKDAY_sample.CSV` — representative CSV output.
+- STM32CubeIDE/CubeMX generated files, HAL/FatFs, and SD SPI driver files — required to build the project.
 
 ## Next steps
 
-- Test repeated resets and power cycles with a fresh time synchronization each time.
-- Verify logging over a longer session.
-- Improve DHT11 startup/read-failure handling and long-run robustness.
-- Keep a backup of the known-working firmware before making changes.
+- Run longer-duration logging tests and inspect the resulting CSV.
+- Test synchronization after repeated resets and power cycles.
+- Improve DHT11 startup/read-failure handling.
+- Keep a backup of the known-working firmware before making further changes.
