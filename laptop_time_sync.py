@@ -4,6 +4,7 @@ Install: py -m pip install pyserial
 Run:     py laptop_time_sync.py
 
 Close PuTTY/serial monitor before running; COM8 is normally exclusive.
+The STM32 firmware should already be running and receiving USART1 interrupts.
 """
 import datetime
 import time
