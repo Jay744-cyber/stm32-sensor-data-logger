@@ -67,6 +67,7 @@ extern volatile uint8_t USER_SD_DiskWriteStatus;
 static uint64_t g_base_seconds = 0;
 static uint32_t g_time_sync_tick = 0;
 static uint8_t g_time_synced = 0U;
+static uint8_t g_time_sync_timeout_reported = 0U;
 static uint32_t g_boot_tick = 0U;
 static uint8_t g_uart_rx_byte = 0U;
 static char g_uart_line[32];
@@ -75,6 +76,7 @@ static volatile size_t g_uart_line_length = 0U;
 static void UART_Print(const char *message);
 static void TimeSync_StartUARTReceive(void);
 static void TimeSync_ProcessPendingUART(void);
+static void TimeSync_ReportTimeoutIfNeeded(void);
 
 static uint8_t IsLeapYear(uint32_t year)
 {
@@ -206,6 +208,20 @@ static void TimeSync_ProcessPendingUART(void)
     }
 
     TimeSync_StartUARTReceive();
+}
+
+/* Report once if laptop time has not arrived after 30 seconds.
+ * This never blocks logging; a valid time message is still accepted later.
+ */
+static void TimeSync_ReportTimeoutIfNeeded(void)
+{
+    if (g_time_synced == 0U &&
+        g_time_sync_timeout_reported == 0U &&
+        (uint32_t)(HAL_GetTick() - g_boot_tick) >= 30000U)
+    {
+        UART_Print("TIME_SYNC_TIMEOUT: using uptime timestamps; laptop time can still be sent later.\\r\\n");
+        g_time_sync_timeout_reported = 1U;
+    }
 }
 
 /* Send a string through UART. */
@@ -882,6 +898,7 @@ int main(void)
 
         /* Process laptop clock messages without blocking sensor logging. */
         TimeSync_ProcessPendingUART();
+        TimeSync_ReportTimeoutIfNeeded();
 
         uint8_t dht_data[5];
 
